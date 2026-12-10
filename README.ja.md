@@ -3,7 +3,8 @@
   <h1>acx</h1>
   <p>コーディングハーネスのファイル読み書き・検索・コマンド実行を置き換え、ターン数・トークン消費・待機時間を減らすローカルI/O</p>
   <p>
-    <a href="https://github.com/defmlr/acx/releases"><img src="https://img.shields.io/github/v/release/defmlr/acx?style=flat-square&label=release&color=111827" alt="Release"></a>
+    <a href="https://crates.io/crates/acx"><img src="https://img.shields.io/crates/v/acx?style=flat-square&label=crates.io&color=111827" alt="crates.io"></a>
+    <a href="https://github.com/defmlr/acx/releases"><img src="https://img.shields.io/github/v/release/defmlr/acx?style=flat-square&label=release&color=374151" alt="Release"></a>
     <a href="https://github.com/defmlr/acx/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/defmlr/acx/ci.yml?branch=main&style=flat-square&label=ci" alt="CI"></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/defmlr/acx?style=flat-square&label=license&color=4b5563" alt="License: MIT"></a>
   </p>
@@ -27,8 +28,8 @@ curl -fsSL https://acx.milu.dev/install.sh | sh
 # Windows (PowerShell)
 irm https://acx.milu.dev/install.ps1 | iex
 
-# ソースからビルド (Rust 1.85+)
-cargo install --git https://github.com/defmlr/acx --locked
+# Cargo (Rust 1.85+)
+cargo install acx
 ```
 
 ハーネスへの導入:
