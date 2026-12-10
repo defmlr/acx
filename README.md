@@ -64,6 +64,21 @@ Running an extra MCP server alongside stock `Read` / `Grep` / `Bash` tools dupli
 - `mutate` — Atomic file writes, edits, and patches with optional same-turn `verify`
 - `exec` — Non-interactive command runner with orphan-pipe cutoff and build/test log folding
 
+## Benchmarks (Preliminary)
+
+Evaluation is still at an early stage, and the benchmark methodology itself is being refined
+The table below is a single-run (`n = 1`) observation on one coding task (implementing a ~1,200-line Rust module with unit tests in `dsh`, 360s cap), recorded while comparing tool-profile designs rather than as a formal benchmark
+
+| Profile | Wall time | Step-1 prompt | Uncached input | Result |
+| :--- | ---: | ---: | ---: | :--- |
+| Vanilla (stock tools) | 360.1 s | 7,475 tok | 32,062+ tok | timed out |
+| Additive (stock + `acx`) | 360.1 s | 8,938 tok | 59,366+ tok | timed out |
+| `acx` 10-tool replacement | 360.1 s | 4,531 tok | 39,180+ tok | timed out |
+| `acx` 5-tool replacement (default) | 289.6 s | 4,334 tok | 27,067 tok | completed (24/24 tests) |
+| `acx` 3-tool replacement | 353.8 s | 4,185 tok | 33,555 tok | completed (25/25 tests) |
+
+Multi-run measurements across harnesses and tasks are planned once the evaluation setup is settled
+
 ## CLI
 
 ```text
