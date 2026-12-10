@@ -1,10 +1,14 @@
-<p><img src="assets/icon.png" alt="acxio" width="64"></p>
-
-# acxio (`acx`)
-
-English | [Japanese](README.ja.md)
-
-Local I/O that replaces a coding harness's file, search, and shell tools to reduce turns, token usage, and wait time
+<div align="center">
+  <img src="assets/icon.png" alt="acxio" width="72">
+  <h1>acxio (<code>acx</code>)</h1>
+  <p>Local I/O that replaces a coding harness's file, search, and shell tools to reduce turns, token usage, and wait time</p>
+  <p>
+    <a href="https://github.com/defmlr/acxio/releases"><img src="https://img.shields.io/github/v/release/defmlr/acxio?style=flat-square&label=release&color=111827" alt="Release"></a>
+    <a href="https://github.com/defmlr/acxio/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/defmlr/acxio/ci.yml?branch=main&style=flat-square&label=ci" alt="CI"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/defmlr/acxio?style=flat-square&label=license&color=4b5563" alt="License: MIT"></a>
+  </p>
+  <p>English | <a href="README.ja.md">Japanese</a></p>
+</div>
 
 - Skip unchanged file re-reads in one line, or read large files by function skeleton or symbol
 - Run multiple file reads and searches in parallel in one turn
