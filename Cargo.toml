@@ -1,0 +1,74 @@
+[package]
+name = "acxio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "In-memory context I/O for coding agents (acx)."
+authors = ["defmlr"]
+readme = "README.md"
+repository = "https://github.com/defmlr/acxio"
+keywords = ["mcp", "ai-agents", "code-search", "context", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[lib]
+name = "acxio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "acx"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+axum = { version = "0.8", features = ["macros"] }
+bytes = "1.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+dirs = "6.0"
+flate2 = "1.1"
+globset = "0.4"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+hex = "0.4"
+ignore = "0.4"
+memchr = "2.8"
+notify = "8.0"
+parking_lot = "0.12"
+rand = "0.9"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+similar = "2.7"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3.19"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

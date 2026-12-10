@@ -1,0 +1,85 @@
+<p><img src="assets/icon.png" alt="acxio" width="64"></p>
+
+# acxio (`acx`)
+
+English | [Japanese](README.ja.md)
+
+Local I/O that replaces a coding harness's file, search, and shell tools to reduce turns, token usage, and wait time
+
+- Skip unchanged file re-reads in one line, or read large files by function skeleton or symbol
+- Run multiple file reads and searches in parallel in one turn
+- Edit files, run tests, and attach compiler error context in one turn
+- Fold passing build and test output while keeping warnings, failures, and summaries
+- Search a memory-cached workspace and run commands directly without per-call shell startup or lingering pipes
+
+Supported OS: Windows (x64), macOS (Apple Silicon / Intel), Linux (x64 / arm64)
+
+## Install
+
+```bash
+# macOS / Linux
+curl -fsSL https://acx.milu.dev/install.sh | sh
+
+# Windows (PowerShell)
+irm https://acx.milu.dev/install.ps1 | iex
+
+# Build from source (Rust 1.85+)
+cargo install --git https://github.com/defmlr/acxio --locked
+```
+
+Configure a harness:
+
+```bash
+# Project config
+acx install --agent <claude|opencode|codex|antigravity|cursor>
+
+# Global config
+acx install --agent <claude|opencode|codex|antigravity|cursor> --global
+
+# Status & removal
+acx status
+acx uninstall
+```
+
+Running an extra MCP server alongside stock `Read` / `Grep` / `Bash` tools duplicates tool schemas, so `acx install` disables or redirects stock local I/O
+`acx uninstall` restores the previous config
+
+| Agent | Config |
+| :--- | :--- |
+| `claude` | `.claude/settings.local.json` or `~/.claude/settings.json` (images/PDFs pass through) |
+| `opencode` | `opencode.json` or `~/.config/opencode/opencode.json` |
+| `codex` | `.codex/config.toml` + `hooks.json` |
+| `antigravity` | `.agents/plugins/acxio/` or `~/.gemini/config/plugins/acxio/` |
+| `cursor` | `.cursor/mcp.json` + `.cursor/hooks.json` |
+
+## Tools
+
+- `batch` — Parallel reads, searches, directory listings, and `git status`
+- `read` — Watched memory-cached file reader with skeleton folding and symbol slicing
+- `grep` — In-memory regex search with symbol definitions ranked first
+- `mutate` — Atomic file writes, edits, and patches with optional same-turn `verify`
+- `exec` — Non-interactive command runner with orphan-pipe cutoff and build/test log folding
+
+## CLI
+
+```text
+acx install --agent <claude|opencode|codex|antigravity|cursor> [--global]
+acx uninstall [--agent <claude|opencode|codex|antigravity|cursor|all>] [--global|--project]
+acx status [--root <dir>]
+acx mcp [--root <dir>]
+acx serve [--port 18765] [--root <dir>] [--token <secret>]
+acx init --agent <claude|opencode|codex|antigravity|cursor|dsh>
+acx impact <file> [start..end] [--root <dir>]    # Rust change-impact check
+acx doctor [--root <dir>]
+```
+
+## Notes
+
+- Runs locally with no cloud dependency, API key, or telemetry
+- `docker`, `kubectl`, `terraform`, `ssh`, `gh`, and `git push`/`pull`/`clone` pass through hooks
+- Append `# allow-shell` for a single shell command, or set `ACX_DISABLE=1` / create `.no-acx` to pause hook redirection
+- `~/.ssh`, `~/.aws`, `~/.gnupg`, `*.pem`, `*.key`, `id_rsa`, etc. are excluded from `read` / `grep` by default (`ACX_ALLOW_SECRETS=1` overrides)
+
+## License
+
+MIT

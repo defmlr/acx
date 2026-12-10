@@ -1,0 +1,10 @@
+/target
+/bench_runs
+*.pdb
+*.acx-backup
+.no-acx
+.claude/
+.agents/
+.cursor/
+.codex/
+opencode.json
