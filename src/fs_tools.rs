@@ -1602,6 +1602,9 @@ pub fn execute_grep_prepared_with_case(
     if pattern.is_empty() {
         bail!("Search pattern cannot be empty");
     }
+    let workspace_root_buf = crate::access::canonicalize_clean(workspace_root)
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let workspace_root = workspace_root_buf.as_path();
     let search_target = match scope_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(rel) => access.authorize_path(rel, Some(workspace_root))?,
         None => access.authorize_path(&workspace_root.to_string_lossy(), None)?,
@@ -2363,12 +2366,13 @@ fn collect_explicit_scope_files(base_dir: &Path, workspace_root: &Path) -> Vec<I
 }
 
 fn collect_unindexed_files(base_dir: &Path, workspace_root: &Path) -> Vec<IndexedWorkspaceFile> {
+    let root_for_filter = base_dir.to_path_buf();
     let walker = WalkBuilder::new(base_dir)
         .hidden(false)
         .git_ignore(true)
         .git_global(false)
-        .filter_entry(|e| {
-            e.file_name() != ".git" && e.file_name() != "node_modules" && e.file_name() != "target"
+        .filter_entry(move |e| {
+            e.path() == root_for_filter || !crate::cache::is_heavy_generated_dir_name(e.file_name())
         })
         .build();
     let mut out = Vec::new();
@@ -2405,6 +2409,9 @@ pub fn execute_symbols(
     if q_trim.is_empty() {
         bail!("Symbol query cannot be empty");
     }
+    let workspace_root_buf = crate::access::canonicalize_clean(workspace_root)
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let workspace_root = workspace_root_buf.as_path();
     let scope_target = match scope_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(rel) => access.authorize_path(rel, Some(workspace_root))?,
         None => access.authorize_path(&workspace_root.to_string_lossy(), None)?,
@@ -2643,6 +2650,9 @@ pub fn execute_glob(
     pattern: &str,
     scope_path: Option<&str>,
 ) -> Result<(String, usize)> {
+    let workspace_root_buf = crate::access::canonicalize_clean(workspace_root)
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let workspace_root = workspace_root_buf.as_path();
     let base_dir = match scope_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(rel) => access.authorize_path(rel, Some(workspace_root))?,
         None => access.authorize_path(&workspace_root.to_string_lossy(), None)?,
