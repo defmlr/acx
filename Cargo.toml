@@ -1,5 +1,5 @@
 [package]
-name = "acxio"
+name = "acx"
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
@@ -7,12 +7,13 @@ license = "MIT"
 description = "In-memory context I/O for coding agents (acx)."
 authors = ["defmlr"]
 readme = "README.md"
-repository = "https://github.com/defmlr/acxio"
+homepage = "https://acx.milu.dev"
+repository = "https://github.com/defmlr/acx"
 keywords = ["mcp", "ai-agents", "code-search", "context", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
 [lib]
-name = "acxio"
+name = "acx"
 path = "src/lib.rs"
 
 [[bin]]

@@ -1,11 +1,11 @@
 <div align="center">
-  <img src="assets/icon.png" alt="acxio" width="72">
-  <h1>acxio (<code>acx</code>)</h1>
+  <img src="assets/icon.png" alt="acx" width="72">
+  <h1>acx</h1>
   <p>コーディングハーネスのファイル読み書き・検索・コマンド実行を置き換え、ターン数・トークン消費・待機時間を減らすローカルI/O</p>
   <p>
-    <a href="https://github.com/defmlr/acxio/releases"><img src="https://img.shields.io/github/v/release/defmlr/acxio?style=flat-square&label=release&color=111827" alt="Release"></a>
-    <a href="https://github.com/defmlr/acxio/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/defmlr/acxio/ci.yml?branch=main&style=flat-square&label=ci" alt="CI"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/defmlr/acxio?style=flat-square&label=license&color=4b5563" alt="License: MIT"></a>
+    <a href="https://github.com/defmlr/acx/releases"><img src="https://img.shields.io/github/v/release/defmlr/acx?style=flat-square&label=release&color=111827" alt="Release"></a>
+    <a href="https://github.com/defmlr/acx/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/defmlr/acx/ci.yml?branch=main&style=flat-square&label=ci" alt="CI"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/defmlr/acx?style=flat-square&label=license&color=4b5563" alt="License: MIT"></a>
   </p>
   <p><a href="README.md">English</a> | Japanese</p>
 </div>
@@ -28,7 +28,7 @@ curl -fsSL https://acx.milu.dev/install.sh | sh
 irm https://acx.milu.dev/install.ps1 | iex
 
 # ソースからビルド (Rust 1.85+)
-cargo install --git https://github.com/defmlr/acxio --locked
+cargo install --git https://github.com/defmlr/acx --locked
 ```
 
 ハーネスへの導入:

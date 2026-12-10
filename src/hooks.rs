@@ -625,7 +625,7 @@ pub fn render_harness_config(
                 "name": "acxio",
                 "version": env!("CARGO_PKG_VERSION"),
                 "description": "In-memory context I/O replacing stock file, search, and shell tools.",
-                "repository": "https://github.com/defmlr/acxio"
+                "repository": "https://github.com/defmlr/acx"
             }))?;
             let mcp_entry = match http_url {
                 Some(url) => json!({ "url": url }),
@@ -947,7 +947,7 @@ pub fn install_harness(
             "name": "acxio",
             "version": env!("CARGO_PKG_VERSION"),
             "description": "In-memory context I/O replacing stock file, search, and shell tools.",
-            "repository": "https://github.com/defmlr/acxio"
+            "repository": "https://github.com/defmlr/acx"
         }))?;
         write_atomic_str(&target, &format!("{plugin_manifest}\n"))?;
 

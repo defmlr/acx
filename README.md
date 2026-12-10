@@ -1,11 +1,11 @@
 <div align="center">
-  <img src="assets/icon.png" alt="acxio" width="72">
-  <h1>acxio (<code>acx</code>)</h1>
+  <img src="assets/icon.png" alt="acx" width="72">
+  <h1>acx</h1>
   <p>Local I/O that replaces a coding harness's file, search, and shell tools to reduce turns, token usage, and wait time</p>
   <p>
-    <a href="https://github.com/defmlr/acxio/releases"><img src="https://img.shields.io/github/v/release/defmlr/acxio?style=flat-square&label=release&color=111827" alt="Release"></a>
-    <a href="https://github.com/defmlr/acxio/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/defmlr/acxio/ci.yml?branch=main&style=flat-square&label=ci" alt="CI"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/defmlr/acxio?style=flat-square&label=license&color=4b5563" alt="License: MIT"></a>
+    <a href="https://github.com/defmlr/acx/releases"><img src="https://img.shields.io/github/v/release/defmlr/acx?style=flat-square&label=release&color=111827" alt="Release"></a>
+    <a href="https://github.com/defmlr/acx/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/defmlr/acx/ci.yml?branch=main&style=flat-square&label=ci" alt="CI"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/defmlr/acx?style=flat-square&label=license&color=4b5563" alt="License: MIT"></a>
   </p>
   <p>English | <a href="README.ja.md">Japanese</a></p>
 </div>
@@ -28,7 +28,7 @@ curl -fsSL https://acx.milu.dev/install.sh | sh
 irm https://acx.milu.dev/install.ps1 | iex
 
 # Build from source (Rust 1.85+)
-cargo install --git https://github.com/defmlr/acxio --locked
+cargo install --git https://github.com/defmlr/acx --locked
 ```
 
 Configure a harness:

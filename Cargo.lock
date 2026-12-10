@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "acxio"
+name = "acx"
 version = "0.1.1"
 dependencies = [
  "anyhow",

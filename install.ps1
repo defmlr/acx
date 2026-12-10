@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$Repo = "defmlr/acxio"
+$Repo = "defmlr/acx"
 $BinName = "acx.exe"
 $Target = "x86_64-pc-windows-msvc"
 $Archive = "acx-$Target.zip"

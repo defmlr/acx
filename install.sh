@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="defmlr/acxio"
+REPO="defmlr/acx"
 BIN_NAME="acx"
 INSTALL_DIR="${ACX_INSTALL_DIR:-$HOME/.local/bin}"
 

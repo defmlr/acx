@@ -1,14 +1,14 @@
-use acxio::access::{AccessMode, DirectoryAccessPolicy, canonicalize_clean, save_directory_access_toml};
-use acxio::cache::WorkspaceCache;
-use acxio::fs_tools::{GrepOptions, extract_structural_skeleton, execute_grep_with_options};
-use acxio::hooks::{
+use acx::access::{AccessMode, DirectoryAccessPolicy, canonicalize_clean, save_directory_access_toml};
+use acx::cache::WorkspaceCache;
+use acx::fs_tools::{GrepOptions, extract_structural_skeleton, execute_grep_with_options};
+use acx::hooks::{
     HookDecision, HookWireFormat, InstallScope, evaluate_pre_tool_use, install_harness,
     render_harness_config, render_install_status, uninstall_harness,
 };
-use acxio::impact::analyze_change_impact;
-use acxio::profiles::SurfaceProfile;
-use acxio::runner::{ShortCommandInput, run_short_command};
-use acxio::server::{AcxEngine, build_http_router, run_stdio_server};
+use acx::impact::analyze_change_impact;
+use acx::profiles::SurfaceProfile;
+use acx::runner::{ShortCommandInput, run_short_command};
+use acx::server::{AcxEngine, build_http_router, run_stdio_server};
 use anyhow::{Context, Result, bail};
 use std::io::Read;
 use std::path::PathBuf;
@@ -62,7 +62,7 @@ fn main() -> Result<()> {
                 .enable_all()
                 .build()?;
             rt.block_on(async move {
-                let _mcp_lease = acxio::hooks::McpLivenessLease::acquire_in(None);
+                let _mcp_lease = acx::hooks::McpLivenessLease::acquire_in(None);
                 let addr = format!("127.0.0.1:{port}");
                 let listener = tokio::net::TcpListener::bind(&addr).await?;
                 eprintln!(
@@ -105,7 +105,7 @@ fn main() -> Result<()> {
 
                 // Automatic deadlock failsafe: if no local `acx mcp` / `acx serve` server is alive,
                 // Fail-Open immediately so the host agent can fall back to its built-in tools.
-                let decision = if !skip_liveness && !acxio::hooks::has_live_mcp_server(None) {
+                let decision = if !skip_liveness && !acx::hooks::has_live_mcp_server(None) {
                     HookDecision::Allow
                 } else {
                     evaluate_pre_tool_use(&payload, profile)
