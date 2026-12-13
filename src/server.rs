@@ -418,6 +418,7 @@ async fn run_verify_step(
     })
     .await?;
     engine.cache.bump_external_gen();
+    engine.cache.invalidate_tree_for(ws_root);
 
     let (distilled, saved) = distill_dev_output(&res.text);
     let ok = res.exit_code == Some(0);
@@ -792,6 +793,9 @@ async fn dispatch_tool_inner(
                     .poll_or_control(session_key, sid as u32, input, wait_ms, 24_000)
                     .await?;
                 engine.cache.bump_external_gen();
+                if !snap.running {
+                    engine.cache.invalidate_tree_for(&ws_root);
+                }
                 let (distilled, saved) = distill_dev_output(&snap.output);
                 engine.stats.lock().distilled_chars_saved += saved as u64;
                 let status = if snap.running {
@@ -862,6 +866,9 @@ async fn dispatch_tool_inner(
                     )
                     .await?;
                 engine.cache.bump_external_gen();
+                if !snap.running {
+                    engine.cache.invalidate_tree_for(&ws_root);
+                }
                 let (distilled, saved) = distill_dev_output(&snap.output);
                 engine.stats.lock().distilled_chars_saved += saved as u64;
                 return Ok((
@@ -893,6 +900,7 @@ async fn dispatch_tool_inner(
             })
             .await?;
             engine.cache.bump_external_gen();
+            engine.cache.invalidate_tree_for(&ws_root);
 
             let (mut out_text, saved) = distill_dev_output(&res.text);
             engine.stats.lock().distilled_chars_saved += saved as u64;

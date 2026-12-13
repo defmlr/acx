@@ -1474,10 +1474,14 @@ impl GrepPrepared {
 
     /// Compact file-level hit map (`path: count`), reducing wide-search discovery output
     /// when an agent only needs matching paths and frequencies.
-    pub fn render_files_summary(&self, char_budget: usize, max_files: Option<usize>) -> String {
+    pub fn render_files_summary_with_flag(
+        &self,
+        char_budget: usize,
+        max_files: Option<usize>,
+    ) -> (String, bool) {
         let cap_note = if self.index_capped { INDEX_CAP_NOTICE } else { "" };
         if self.total_matches == 0 || self.file_summaries.is_empty() {
-            return format!("No matches for `{}`.{cap_note}", self.pattern);
+            return (format!("No matches for `{}`.{cap_note}", self.pattern), self.index_capped);
         }
         let mut ranked: Vec<(&str, u8, usize)> = self
             .file_summaries
@@ -1489,22 +1493,33 @@ impl GrepPrepared {
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| a.0.cmp(b.0))
         });
-        let cap = max_files.unwrap_or(ranked.len()).max(1);
+        let total_ranked = ranked.len();
+        let cap = max_files.unwrap_or(total_ranked).max(1);
         let body_budget = char_budget.saturating_sub(96 + cap_note.len()).max(160);
         let mut lines_out = String::new();
+        let mut shown = 0usize;
         for (path, _, cnt) in ranked.into_iter().take(cap) {
             let row = format!("{path}: {cnt}\n");
             if !lines_out.is_empty() && lines_out.len() + row.len() > body_budget {
                 break;
             }
             lines_out.push_str(&row);
+            shown += 1;
         }
-        format!(
-            "[Grep files: {} match(es) across {} file(s)]\n{}{cap_note}",
-            self.total_matches,
-            self.matched_files,
-            lines_out.trim_end()
+        let was_capped = shown < total_ranked || self.index_capped;
+        (
+            format!(
+                "[Grep files: {} match(es) across {} file(s)]\n{}{cap_note}",
+                self.total_matches,
+                self.matched_files,
+                lines_out.trim_end()
+            ),
+            was_capped,
         )
+    }
+
+    pub fn render_files_summary(&self, char_budget: usize, max_files: Option<usize>) -> String {
+        self.render_files_summary_with_flag(char_budget, max_files).0
     }
 }
 
@@ -1646,11 +1661,13 @@ pub fn execute_grep_prepared_with_case(
             .unwrap_or("")
             .to_string();
         let norm_key = crate::access::normalize_path_key(&search_target);
+        let size_bytes = fs::metadata(&search_target).ok().map(|m| m.len());
         owned_candidates = vec![IndexedWorkspaceFile {
             abs_path: search_target,
             rel_slash,
             file_name,
             norm_key,
+            size_bytes,
         }];
         &owned_candidates
     } else if !search_target.starts_with(workspace_root) {
@@ -1747,7 +1764,7 @@ pub fn execute_grep_prepared_with_case(
     if worker_count <= 1 {
         let pre_cached = cache.peek_cached_entries_batch(candidates);
         for (file, maybe_entry) in candidates.iter().zip(pre_cached.into_iter()) {
-            if is_image_extension(&file.abs_path) {
+            if is_grep_skipped_binary_extension(&file.abs_path) {
                 continue;
             }
             if let Some((blocks, m_cnt)) = grep_single_file_rich_with_entry(
@@ -1781,12 +1798,13 @@ pub fn execute_grep_prepared_with_case(
                     let mut local_summaries = Vec::new();
                     let mut local_matches = 0usize;
                     let mut local_files = 0usize;
+                    let pre_cached = cache.peek_cached_entries_batch(chunk);
 
-                    for file in chunk {
-                        if is_image_extension(&file.abs_path) {
+                    for (file, maybe_entry) in chunk.iter().zip(pre_cached.into_iter()) {
+                        if is_grep_skipped_binary_extension(&file.abs_path) {
                             continue;
                         }
-                        if let Some((blocks, m_cnt)) = grep_single_file_rich(
+                        if let Some((blocks, m_cnt)) = grep_single_file_rich_with_entry(
                             cache,
                             home_dir_ref,
                             &m_clone,
@@ -1794,6 +1812,7 @@ pub fn execute_grep_prepared_with_case(
                             finder_ref,
                             file,
                             ctx_n,
+                            maybe_entry,
                         ) {
                             let best_tier = blocks.iter().map(|b| b.tier).min().unwrap_or(1);
                             local_summaries.push((file.rel_slash.clone(), best_tier, m_cnt));
@@ -2066,26 +2085,95 @@ impl GrepPrefilter {
     }
 }
 
-fn grep_single_file_rich<M: Matcher>(
+fn load_cold_file_entry<F>(
     cache: &WorkspaceCache,
-    home_dir: &Path,
-    matcher: &M,
-    prefilter: &GrepPrefilter,
-    simd_finder: Option<&memchr::memmem::Finder<'_>>,
     file: &IndexedWorkspaceFile,
-    ctx_lines: usize,
-) -> Option<(Vec<RankedGrepBlock>, usize)> {
-    let pre = cache.peek_validated_indexed_entry(file);
-    grep_single_file_rich_with_entry(
-        cache,
-        home_dir,
-        matcher,
-        prefilter,
-        simd_finder,
-        file,
-        ctx_lines,
-        pre,
-    )
+    matches_bytes: F,
+) -> Option<CachedTextFile>
+where
+    F: FnOnce(&[u8]) -> bool,
+{
+    if file
+        .size_bytes
+        .is_some_and(|sz| sz > MAX_GREP_FILE_BYTES as u64)
+    {
+        return None;
+    }
+
+    let mut f = fs::File::open(&file.abs_path).ok()?;
+    let pre_meta = f.metadata().ok();
+    if pre_meta
+        .as_ref()
+        .is_some_and(|m| m.len() > MAX_GREP_FILE_BYTES as u64)
+    {
+        return None;
+    }
+    cache.record_disk_read();
+
+    let mut probe = [0u8; 8192];
+    let mut n = 0usize;
+    while n < probe.len() {
+        match std::io::Read::read(&mut f, &mut probe[n..]) {
+            Ok(0) => break,
+            Ok(r) => n += r,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if n == 0 || probe[..n].iter().take(4096).any(|&b| b == 0) {
+        return None;
+    }
+
+    // Zero-heap stack fast path for files < 8 KiB (preserves non-UTF-8 lossy fallback on match)
+    if n < probe.len() {
+        let matched = matches_bytes(&probe[..n]);
+        if !matched {
+            if is_cacheable_source_file(&file.abs_path) {
+                let _ = cache.cache_opportunistic_slice_with_meta(
+                    &file.abs_path,
+                    &probe[..n],
+                    pre_meta.as_ref(),
+                );
+            }
+            return None;
+        }
+        return Some(cache.cache_or_lossy_slice_with_meta(
+            &file.abs_path,
+            &probe[..n],
+            pre_meta.as_ref(),
+        ));
+    }
+
+    // Bounded continuation read on the same open handle for 8 KiB ..= 8 MiB text files
+    let cap = pre_meta
+        .as_ref()
+        .map(|m| m.len())
+        .or(file.size_bytes)
+        .unwrap_or(16384)
+        .min((MAX_GREP_FILE_BYTES + 1) as u64) as usize;
+    let mut bytes = Vec::with_capacity(cap.max(probe.len()));
+    bytes.extend_from_slice(&probe);
+    let max_rest = (MAX_GREP_FILE_BYTES - probe.len() + 1) as u64;
+    if std::io::Read::read_to_end(&mut std::io::Read::take(&mut f, max_rest), &mut bytes).is_err() {
+        return None;
+    }
+    if bytes.len() > MAX_GREP_FILE_BYTES {
+        return None;
+    }
+
+    let matched = matches_bytes(&bytes);
+    if !matched {
+        if bytes.len() <= MAX_OPPORTUNISTIC_SOURCE_BYTES && is_cacheable_source_file(&file.abs_path)
+        {
+            let _ = cache.cache_opportunistic_entry_with_meta(
+                &file.abs_path,
+                bytes,
+                pre_meta.as_ref(),
+            );
+        }
+        return None;
+    }
+    Some(cache.cache_or_lossy_entry_with_meta(&file.abs_path, bytes, pre_meta.as_ref()))
 }
 
 fn grep_single_file_rich_with_entry<M: Matcher>(
@@ -2117,32 +2205,14 @@ fn grep_single_file_rich_with_entry<M: Matcher>(
         }
         cached_entry
     } else {
-        let pre_meta = fs::metadata(&file.abs_path).ok();
-        if pre_meta
-            .as_ref()
-            .is_some_and(|m| m.len() > MAX_GREP_FILE_BYTES as u64)
-        {
-            return None;
-        }
-        cache.record_disk_read();
-        let bytes = fs::read(&file.abs_path).ok()?;
-        if bytes.len() > MAX_GREP_FILE_BYTES || bytes.iter().take(4096).any(|&b| b == 0) {
-            return None;
-        }
-        let first_hit = matcher.find(&bytes).ok().flatten();
-        if first_hit.is_none() {
-            if bytes.len() <= MAX_OPPORTUNISTIC_SOURCE_BYTES
-                && is_cacheable_source_file(&file.abs_path)
-            {
-                let _ = cache.cache_opportunistic_entry_with_meta(
-                    &file.abs_path,
-                    bytes,
-                    pre_meta.as_ref(),
-                );
+        load_cold_file_entry(cache, file, |buf| {
+            if let Some(finder) = simd_finder {
+                if finder.find(buf).is_none() {
+                    return false;
+                }
             }
-            return None;
-        }
-        cache.cache_or_lossy_entry_with_meta(&file.abs_path, bytes, pre_meta.as_ref())
+            matcher.find(buf).ok().flatten().is_some()
+        })?
     };
 
     let bytes = entry.content.as_bytes();
@@ -2175,12 +2245,10 @@ fn grep_single_file_rich_with_entry<M: Matcher>(
         return None;
     }
 
-    let is_test_or_doc = file.rel_slash.ends_with(".md")
-        || file.rel_slash.contains("/tests/")
-        || file.rel_slash.contains(".test.")
-        || file.rel_slash.ends_with("_test.rs");
+    let is_test_or_doc = is_low_priority_grep_path(&file.rel_slash);
+    let scan_symbols = !is_non_code_data_or_doc_extension(&file.abs_path);
 
-    const MAX_BLOCKS_PER_FILE: usize = 48;
+    const MAX_BLOCKS_PER_FILE: usize = 512;
     let total_m = matched_indices.len();
     let render_indices = &matched_indices[..matched_indices.len().min(MAX_BLOCKS_PER_FILE)];
     let mut blocks = Vec::new();
@@ -2190,23 +2258,25 @@ fn grep_single_file_rich_with_entry<M: Matcher>(
         let mut last_sym: Option<(usize, String)> = None;
         let mut scan_cursor = 0usize;
         for &m_idx in render_indices {
-            while scan_cursor <= m_idx {
-                let candidate = entry.line_str(scan_cursor).trim_end();
-                if is_structural_symbol_line(candidate) {
-                    let clean = candidate.trim().trim_end_matches('{').trim_end();
-                    let s: String = if clean.chars().count() > 56 {
-                        let prefix: String = clean.chars().take(53).collect();
-                        format!("{prefix}...")
-                    } else {
-                        clean.to_string()
-                    };
-                    last_sym = Some((scan_cursor, s));
+            if scan_symbols {
+                while scan_cursor <= m_idx {
+                    let candidate = entry.line_str(scan_cursor).trim_end();
+                    if is_structural_symbol_line(candidate) {
+                        let clean = candidate.trim().trim_end_matches('{').trim_end();
+                        let s: String = if clean.chars().count() > 56 {
+                            let prefix: String = clean.chars().take(53).collect();
+                            format!("{prefix}...")
+                        } else {
+                            clean.to_string()
+                        };
+                        last_sym = Some((scan_cursor, s));
+                    }
+                    scan_cursor += 1;
                 }
-                scan_cursor += 1;
             }
             let raw_line = entry.line_str(m_idx);
             let line_str = clip_line(raw_line, 240);
-            let is_def = is_structural_symbol_line(raw_line);
+            let is_def = scan_symbols && is_structural_symbol_line(raw_line);
             let tier: u8 = if is_def && !is_test_or_doc {
                 0
             } else if !is_test_or_doc {
@@ -2248,22 +2318,27 @@ fn grep_single_file_rich_with_entry<M: Matcher>(
         }
 
         for (s, e, hits) in ranges {
-            let enclosing = (0..=hits[0])
-                .rev()
-                .find(|&i| is_structural_symbol_line(entry.line_str(i)))
-                .map(|i| {
-                    entry
-                        .line_str(i)
-                        .trim()
-                        .trim_end_matches('{')
-                        .trim_end()
-                        .chars()
-                        .take(56)
-                        .collect::<String>()
-                });
-            let any_def = hits
-                .iter()
-                .any(|&i| is_structural_symbol_line(entry.line_str(i)));
+            let enclosing = if scan_symbols {
+                (0..=hits[0])
+                    .rev()
+                    .find(|&i| is_structural_symbol_line(entry.line_str(i)))
+                    .map(|i| {
+                        entry
+                            .line_str(i)
+                            .trim()
+                            .trim_end_matches('{')
+                            .trim_end()
+                            .chars()
+                            .take(56)
+                            .collect::<String>()
+                    })
+            } else {
+                None
+            };
+            let any_def = scan_symbols
+                && hits
+                    .iter()
+                    .any(|&i| is_structural_symbol_line(entry.line_str(i)));
             let tier: u8 = if any_def && !is_test_or_doc {
                 0
             } else if !is_test_or_doc {
@@ -2342,6 +2417,10 @@ fn collect_explicit_scope_files(base_dir: &Path, workspace_root: &Path) -> Vec<I
     let mut out = Vec::new();
     for dent in walker.flatten() {
         if dent.file_type().is_some_and(|ft| ft.is_file()) {
+            #[cfg(windows)]
+            let size_bytes = dent.metadata().ok().map(|m| m.len());
+            #[cfg(not(windows))]
+            let size_bytes = None;
             let p = dent.into_path();
             let rel_slash = relative_display(&p, workspace_root).replace('\\', "/");
             let file_name = p
@@ -2355,6 +2434,7 @@ fn collect_explicit_scope_files(base_dir: &Path, workspace_root: &Path) -> Vec<I
                 rel_slash,
                 file_name,
                 norm_key,
+                size_bytes,
             });
             if out.len() >= MAX_EXPLICIT_SCOPE_FILES {
                 break;
@@ -2378,6 +2458,10 @@ fn collect_unindexed_files(base_dir: &Path, workspace_root: &Path) -> Vec<Indexe
     let mut out = Vec::new();
     for dent in walker.flatten() {
         if dent.file_type().is_some_and(|ft| ft.is_file()) {
+            #[cfg(windows)]
+            let size_bytes = dent.metadata().ok().map(|m| m.len());
+            #[cfg(not(windows))]
+            let size_bytes = None;
             let p = dent.into_path();
             let rel_slash = relative_display(&p, workspace_root).replace('\\', "/");
             let file_name = p
@@ -2391,6 +2475,7 @@ fn collect_unindexed_files(base_dir: &Path, workspace_root: &Path) -> Vec<Indexe
                 rel_slash,
                 file_name,
                 norm_key,
+                size_bytes,
             });
         }
     }
@@ -2434,27 +2519,41 @@ pub fn execute_symbols(
             .unwrap_or("")
             .to_string();
         let norm_key = crate::access::normalize_path_key(&scope_target);
+        let size_bytes = fs::metadata(&scope_target).ok().map(|m| m.len());
         single_file_holder = vec![IndexedWorkspaceFile {
             abs_path: scope_target,
             rel_slash,
             file_name,
             norm_key,
+            size_bytes,
         }];
         single_file_holder
             .iter()
-            .filter(|f| !is_image_extension(&f.abs_path))
+            .filter(|f| !is_grep_skipped_binary_extension(&f.abs_path))
             .collect()
     } else if !scope_target.starts_with(workspace_root) {
         unindexed_holder = collect_unindexed_files(&scope_target, workspace_root);
         unindexed_holder
             .iter()
-            .filter(|f| !is_image_extension(&f.abs_path))
+            .filter(|f| {
+                !is_grep_skipped_binary_extension(&f.abs_path)
+                    && !is_non_code_data_or_doc_extension(&f.abs_path)
+                    && !f
+                        .size_bytes
+                        .is_some_and(|sz| sz > MAX_GREP_FILE_BYTES as u64)
+            })
             .collect()
     } else if scope_targets_excluded_dir(&scope_target, workspace_root) {
         unindexed_holder = collect_explicit_scope_files(&scope_target, workspace_root);
         unindexed_holder
             .iter()
-            .filter(|f| !is_image_extension(&f.abs_path))
+            .filter(|f| {
+                !is_grep_skipped_binary_extension(&f.abs_path)
+                    && !is_non_code_data_or_doc_extension(&f.abs_path)
+                    && !f
+                        .size_bytes
+                        .is_some_and(|sz| sz > MAX_GREP_FILE_BYTES as u64)
+            })
             .collect()
     } else {
         let scope_prefix = if scope_target == workspace_root {
@@ -2471,14 +2570,24 @@ pub fn execute_symbols(
             .iter()
             .filter(|f| {
                 (scope_prefix.is_empty() || f.rel_slash.starts_with(&scope_prefix))
-                    && !is_image_extension(&f.abs_path)
+                    && !is_grep_skipped_binary_extension(&f.abs_path)
+                    && !is_non_code_data_or_doc_extension(&f.abs_path)
+                    && !f
+                        .size_bytes
+                        .is_some_and(|sz| sz > MAX_GREP_FILE_BYTES as u64)
             })
             .collect();
         if filtered.is_empty() && !scope_prefix.is_empty() && scope_target.is_dir() {
             unindexed_holder = collect_explicit_scope_files(&scope_target, workspace_root);
             unindexed_holder
                 .iter()
-                .filter(|f| !is_image_extension(&f.abs_path))
+                .filter(|f| {
+                    !is_grep_skipped_binary_extension(&f.abs_path)
+                        && !is_non_code_data_or_doc_extension(&f.abs_path)
+                        && !f
+                            .size_bytes
+                            .is_some_and(|sz| sz > MAX_GREP_FILE_BYTES as u64)
+                })
                 .collect()
         } else {
             filtered
@@ -2503,46 +2612,25 @@ pub fn execute_symbols(
     let home_dir_ref = access.home_dir();
     let scan_chunk = |chunk: &[&IndexedWorkspaceFile]| -> Vec<(u8, String, usize, String)> {
         let mut local = Vec::new();
-        for &f in chunk {
+        let pre_cached = cache.peek_cached_refs_batch(chunk);
+        for (&f, maybe_entry) in chunk.iter().zip(pre_cached.into_iter()) {
             if is_bulk_grep_excluded_secret(&f.abs_path)
                 || crate::access::is_sensitive_secret_path(&f.abs_path, home_dir_ref)
             {
                 continue;
             }
-            let entry = if let Some(c) = cache.peek_validated_indexed_entry(f) {
+            let entry = if let Some(c) = maybe_entry {
                 c
             } else {
-                let pre_meta = fs::metadata(&f.abs_path).ok();
-                if pre_meta
-                    .as_ref()
-                    .is_some_and(|m| m.len() > MAX_GREP_FILE_BYTES as u64)
-                {
-                    continue;
-                }
-                cache.record_disk_read();
-                let Ok(bytes) = fs::read(&f.abs_path) else {
+                let Some(ent) = load_cold_file_entry(cache, f, |buf| {
+                    fast_precheck
+                        .as_ref()
+                        .map(|m| m.is_match(buf).unwrap_or(true))
+                        .unwrap_or(true)
+                }) else {
                     continue;
                 };
-                if bytes.len() > MAX_GREP_FILE_BYTES || bytes.iter().take(2048).any(|&b| b == 0) {
-                    continue;
-                }
-                let matched = fast_precheck
-                    .as_ref()
-                    .map(|m| m.is_match(&bytes).unwrap_or(true))
-                    .unwrap_or(true);
-                if !matched {
-                    if bytes.len() <= MAX_OPPORTUNISTIC_SOURCE_BYTES
-                        && is_cacheable_source_file(&f.abs_path)
-                    {
-                        let _ = cache.cache_opportunistic_entry_with_meta(
-                            &f.abs_path,
-                            bytes,
-                            pre_meta.as_ref(),
-                        );
-                    }
-                    continue;
-                }
-                cache.cache_or_lossy_entry_with_meta(&f.abs_path, bytes, pre_meta.as_ref())
+                ent
             };
 
             let bytes = entry.content.as_bytes();
@@ -2673,11 +2761,13 @@ pub fn execute_glob(
             .unwrap_or("")
             .to_string();
         let norm_key = crate::access::normalize_path_key(&base_dir);
+        let size_bytes = fs::metadata(&base_dir).ok().map(|m| m.len());
         candidates = vec![IndexedWorkspaceFile {
             abs_path: base_dir.clone(),
             rel_slash,
             file_name,
             norm_key,
+            size_bytes,
         }];
         candidates.as_slice()
     } else if !base_dir.starts_with(workspace_root) {
@@ -2811,7 +2901,7 @@ pub fn execute_write(
     write_atomic_str(&target, content)?;
     cache.write_through(&target, content.to_string());
     if !existed {
-        cache.invalidate_tree();
+        cache.invalidate_tree_for(workspace_root);
     }
     let lines = content.lines().count();
     let action = if existed { "Updated" } else { "Created" };
@@ -2996,6 +3086,28 @@ fn find_overlapping_matches(haystack: &str, needle: &str) -> Vec<usize> {
     out
 }
 
+fn format_match_line_numbers(one_based_lines: impl IntoIterator<Item = usize>) -> String {
+    let mut list: Vec<String> = Vec::new();
+    let mut extra = false;
+    for (i, ln) in one_based_lines.into_iter().enumerate() {
+        if i < 8 {
+            list.push(ln.to_string());
+        } else {
+            extra = true;
+            break;
+        }
+    }
+    if extra {
+        format!("at lines {}, ...", list.join(", "))
+    } else {
+        format!("at lines {}", list.join(", "))
+    }
+}
+
+fn byte_offset_to_line_1based(haystack: &str, byte_offset: usize) -> usize {
+    memchr::memchr_iter(b'\n', &haystack.as_bytes()[..byte_offset]).count() + 1
+}
+
 fn apply_single_replacement(
     haystack: &str,
     old_text: &str,
@@ -3020,8 +3132,13 @@ fn apply_single_replacement(
         out.push_str(&haystack[pos + old_text.len()..]);
         return Ok((out, line_idx));
     } else if exact_matches.len() > 1 {
+        let where_str = format_match_line_numbers(
+            exact_matches
+                .iter()
+                .map(|&pos| byte_offset_to_line_1based(haystack, pos)),
+        );
         bail!(
-            "oldText matched {} times; include more surrounding lines to make it unique",
+            "oldText matched {} times ({where_str}); include more surrounding lines to make it unique",
             exact_matches.len()
         );
     }
@@ -3040,8 +3157,13 @@ fn apply_single_replacement(
             out.push_str(&haystack[pos + crlf_old.len()..]);
             return Ok((out, line_idx));
         } else if crlf_matches.len() > 1 {
+            let where_str = format_match_line_numbers(
+                crlf_matches
+                    .iter()
+                    .map(|&pos| byte_offset_to_line_1based(haystack, pos)),
+            );
             bail!(
-                "oldText matched {} times (CRLF-normalized); include more surrounding context",
+                "oldText matched {} times ({where_str}, CRLF-normalized); include more surrounding context",
                 crlf_matches.len()
             );
         }
@@ -3078,8 +3200,9 @@ fn apply_single_replacement(
             }
             return Ok((joined, hit_pos));
         } else if line_hits.len() > 1 {
+            let where_str = format_match_line_numbers(line_hits.iter().map(|&p| p + 1));
             bail!(
-                "oldText matched {} locations (whitespace-normalized); include more context",
+                "oldText matched {} locations ({where_str}, whitespace-normalized); include more context",
                 line_hits.len()
             );
         }
@@ -3123,8 +3246,9 @@ fn apply_single_replacement(
                 }
                 return Ok((joined, hit_pos));
             } else if indent_hits.len() > 1 {
+                let where_str = format_match_line_numbers(indent_hits.iter().map(|&p| p + 1));
                 bail!(
-                    "oldText matched {} locations (indentation-normalized); include more surrounding lines",
+                    "oldText matched {} locations ({where_str}, indentation-normalized); include more surrounding lines",
                     indent_hits.len()
                 );
             }
@@ -3524,7 +3648,7 @@ pub fn execute_apply_patch(
     }
 
     if tree_changed {
-        cache.invalidate_tree();
+        cache.invalidate_tree_for(workspace_root);
     }
 
     let names: Vec<&str> = results.iter().map(|f| f.path.as_str()).collect();
@@ -4000,6 +4124,122 @@ pub fn is_image_extension(path: &Path) -> bool {
             .map(|e| e.to_ascii_lowercase())
             .as_deref(),
         Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+    )
+}
+
+fn is_non_code_data_or_doc_extension(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "md" | "txt"
+                | "log"
+                | "json"
+                | "jsonl"
+                | "csv"
+                | "tsv"
+                | "xml"
+                | "svg"
+                | "lock"
+        )
+    ) && !matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("CMakeLists.txt")
+    )
+}
+
+fn is_low_priority_grep_path(rel_slash: &str) -> bool {
+    let lower = rel_slash.to_ascii_lowercase();
+    lower.starts_with("docs/")
+        || lower.contains("/docs/")
+        || lower.starts_with("tests/")
+        || lower.contains("/tests/")
+        || lower.contains(".test.")
+        || lower.ends_with("_test.rs")
+        || lower.ends_with("_test.go")
+        || lower.ends_with("_test.cpp")
+        || lower.ends_with("_test.py")
+        || lower.ends_with(".md")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".log")
+        || lower.ends_with(".json")
+        || lower.ends_with(".jsonl")
+        || lower.ends_with(".csv")
+        || lower.ends_with(".tsv")
+        || lower.ends_with(".xml")
+}
+
+fn is_grep_skipped_binary_extension(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "png"
+                | "jpg"
+                | "jpeg"
+                | "webp"
+                | "gif"
+                | "bmp"
+                | "ico"
+                | "tiff"
+                | "tif"
+                | "wav"
+                | "mid"
+                | "midi"
+                | "mp3"
+                | "ogg"
+                | "flac"
+                | "m4a"
+                | "aac"
+                | "opus"
+                | "sf2"
+                | "mp4"
+                | "mkv"
+                | "webm"
+                | "avi"
+                | "mov"
+                | "exe"
+                | "dll"
+                | "pdb"
+                | "lib"
+                | "ilk"
+                | "exp"
+                | "so"
+                | "dylib"
+                | "a"
+                | "o"
+                | "rlib"
+                | "rmeta"
+                | "pyc"
+                | "pyo"
+                | "class"
+                | "wasm"
+                | "npz"
+                | "npy"
+                | "zip"
+                | "7z"
+                | "gz"
+                | "bz2"
+                | "xz"
+                | "zst"
+                | "tar"
+                | "rar"
+                | "whl"
+                | "jar"
+                | "pdf"
+                | "woff"
+                | "woff2"
+                | "ttf"
+                | "otf"
+                | "eot"
+                | "sqlite"
+                | "sqlite3"
+                | "db"
+        )
     )
 }
 
@@ -4516,5 +4756,122 @@ mod tests {
             !py_after.ends_with("\r\n"),
             "1 stray CRLF line must not flip dominant-LF file to CRLF: {py_after:?}"
         );
+    }
+
+    #[test]
+    fn binary_pre_skip_json_thrash_shield_duplicate_edit_lines_and_scoped_tree_invalidation() {
+        let dir = tempdir().unwrap();
+        let root = crate::access::canonicalize_clean(dir.path()).unwrap();
+        let cfg = root.join("config.toml");
+        crate::access::save_directory_access_toml(
+            &cfg,
+            crate::access::AccessMode::All,
+            &[],
+        )
+        .unwrap();
+        let access = DirectoryAccessPolicy::new(cfg, root.clone());
+        let cache = WorkspaceCache::new();
+
+        execute_write(
+            &cache,
+            &access,
+            &root,
+            "src/dup.h",
+            "int a = 1;\r\nfloat gain = 0.5f;\r\nint b = 2;\r\nint c = 3;\r\nfloat gain = 0.5f;\r\n",
+        )
+        .unwrap();
+        let dup_err = format!(
+            "{:#}",
+            execute_edit(
+                &cache,
+                &access,
+                &root,
+                "src/dup.h",
+                &[EditReplacement {
+                    old_text: "int ".to_string(),
+                    new_text: "long ".to_string(),
+                }],
+            )
+            .unwrap_err()
+        );
+        assert!(
+            dup_err.contains("at lines 1, 3, 4"),
+            "expected matched line numbers, got: {dup_err}"
+        );
+
+        // Pre-File::open skip for binary `.wav`
+        let _ = execute_grep(&cache, &access, &root, "fake_token_xyz", None, None, 0).unwrap();
+        fs::write(root.join("src/tone.wav"), b"RIFF____WAVEfmt fake_token_xyz").unwrap();
+        cache.invalidate_tree_for(&root);
+        let (_, misses_before) = cache.io_counters();
+        let (_, wav_hits, _) =
+            execute_grep(&cache, &access, &root, "fake_token_xyz", None, None, 0).unwrap();
+        let (_, misses_after_wav) = cache.io_counters();
+        assert_eq!(wav_hits, 0);
+        assert_eq!(
+            misses_after_wav, misses_before,
+            "binary .wav must be skipped before File::open"
+        );
+
+        // Bulk `.json` and `docs/*.txt` must not pollute opportunistic RAM cache or outrank real code
+        fs::create_dir_all(root.join("docs/evidence")).unwrap();
+        fs::write(
+            root.join("docs/evidence/build_dump.txt"),
+            "Finished `test` profile\nwarning: lint[list-measured] row height\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("docs/evidence/blob.json"),
+            "{\"rule\": \"list-measured\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lint.rs"),
+            "pub fn check_rule() {\n    let id = \"list-measured\";\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/custom_lang.custom_ext"),
+            "def custom_symbol_probe\nend\n",
+        )
+        .unwrap();
+        cache.invalidate_tree_for(&root);
+
+        // Sibling workspace file_index must survive `invalidate_tree_for(&root)`
+        let sibling_dir = tempdir().unwrap();
+        let sibling_root = crate::access::canonicalize_clean(sibling_dir.path()).unwrap();
+        fs::write(sibling_root.join("main.rs"), "fn main() {}\n").unwrap();
+        let _ = cache.file_index(&sibling_root);
+        assert!(cache.has_fresh_file_index(&sibling_root));
+        cache.invalidate_tree_for(&root);
+        assert!(
+            cache.has_fresh_file_index(&sibling_root),
+            "scoped invalidate_tree_for must not wipe sibling workspace file_index"
+        );
+
+        let (ranked_text, total_lm, _) =
+            execute_grep(&cache, &access, &root, "list-measured", None, None, 0).unwrap();
+        assert_eq!(total_lm, 3);
+        let rs_pos = ranked_text.find("src/lint.rs").unwrap();
+        let txt_pos = ranked_text.find("docs/evidence/build_dump.txt").unwrap();
+        assert!(
+            rs_pos < txt_pos,
+            "Tier-1 source hit must rank ahead of docs/evidence/*.txt log dump, got:\n{ranked_text}"
+        );
+        assert!(
+            cache
+                .peek_cached_text(&root.join("docs/evidence/blob.json"))
+                .is_none(),
+            "opportunistic grep must not insert .json data blobs into source RAM cache"
+        );
+        assert!(
+            cache.peek_cached_text(&root.join("src/lint.rs")).is_some(),
+            "opportunistic grep must still warm real .rs source files in RAM cache"
+        );
+
+        // Uncommon language extensions must remain discoverable by `symbols` (blacklist, not whitelist)
+        let (_, custom_sym_cnt) =
+            execute_symbols(&cache, &access, &root, "custom_symbol_probe", None).unwrap();
+        assert_eq!(custom_sym_cnt, 1);
     }
 }

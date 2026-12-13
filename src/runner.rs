@@ -818,6 +818,200 @@ fn looks_like_cmd_batch_invocation(script: &str) -> bool {
         && (bytes[4].is_ascii_whitespace() || bytes[4] == b'"')
 }
 
+/// Returns `true` only when a double-quoted argument spans across a newline (`\n` / `\r`).
+/// Single-line scripts and normal multi-line `cmd` scripts (where quotes close on each line)
+/// return `false` immediately so `cmd.exe` keeps its zero-overhead native fast path.
+fn has_newline_inside_double_quotes(script: &str) -> bool {
+    let mut in_quotes = false;
+    let mut backslashes = 0usize;
+    for b in script.bytes() {
+        match b {
+            b'\\' if in_quotes => {
+                backslashes += 1;
+            }
+            b'"' => {
+                if !in_quotes || backslashes % 2 == 0 {
+                    in_quotes = !in_quotes;
+                }
+                backslashes = 0;
+            }
+            b'\n' | b'\r' => {
+                backslashes = 0;
+                if in_quotes {
+                    return true;
+                }
+            }
+            _ => {
+                backslashes = 0;
+            }
+        }
+    }
+    false
+}
+
+fn is_cmd_internal_builtin(prog: &str) -> bool {
+    let stem = Path::new(prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(prog);
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "cmd"
+            | "cmd.exe"
+            | "call"
+            | "echo"
+            | "if"
+            | "for"
+            | "set"
+            | "setlocal"
+            | "endlocal"
+            | "cd"
+            | "chdir"
+            | "dir"
+            | "del"
+            | "erase"
+            | "copy"
+            | "move"
+            | "ren"
+            | "rename"
+            | "type"
+            | "md"
+            | "mkdir"
+            | "rd"
+            | "rmdir"
+            | "pushd"
+            | "popd"
+            | "start"
+            | "cls"
+            | "exit"
+            | "goto"
+            | "shift"
+            | "mklink"
+            | "assoc"
+            | "ftype"
+            | "path"
+            | "prompt"
+            | "title"
+            | "ver"
+            | "vol"
+    )
+}
+
+/// Parses a single direct command with multi-line quoted arguments (e.g. `python -c "import sys\n..."`
+/// or `"C:\...\python.exe" -c "import subprocess\n..."`) into `(executable, args)` so the process
+/// spawns directly without `cmd.exe` corrupting interior newlines into `" & "`.
+/// Returns `None` if any unquoted shell operator or chaining is present.
+fn try_parse_direct_multiline_argv(script: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut in_quotes = false;
+    let mut chars = trimmed.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if !in_quotes {
+            match ch {
+                ' ' | '\t' => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                '\r' | '\n' | '&' | '|' | '<' | '>' | '(' | ')' | '%' | '^' | ';' | '$' | '`' => {
+                    return None;
+                }
+                '"' => {
+                    in_quotes = true;
+                    in_token = true;
+                }
+                _ => {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            }
+        } else if ch == '\\' {
+            let mut bs = 1usize;
+            while chars.peek() == Some(&'\\') {
+                chars.next();
+                bs += 1;
+            }
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                for _ in 0..(bs / 2) {
+                    cur.push('\\');
+                }
+                if bs % 2 == 0 {
+                    in_quotes = false;
+                } else {
+                    cur.push('"');
+                }
+            } else {
+                for _ in 0..bs {
+                    cur.push('\\');
+                }
+            }
+        } else if ch == '"' {
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                cur.push('"');
+            } else {
+                in_quotes = false;
+            }
+        } else if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            cur.push('\n');
+        } else {
+            cur.push(ch);
+        }
+    }
+
+    if in_quotes {
+        return None;
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() || is_cmd_internal_builtin(&tokens[0]) {
+        return None;
+    }
+    let exe = tokens.remove(0);
+    Some((exe, tokens))
+}
+
+/// In PowerShell, starting a command line with a quoted executable path (`"C:\...\python.exe" -c ...`)
+/// without `&` fails with `Unexpected token`. Prepend `& ` only for unambiguous quoted executable invocations.
+fn normalize_powershell_leading_quoted_exe(script: &str) -> String {
+    let trimmed_start = script.trim_start();
+    if let Some(after_open) = trimmed_start.strip_prefix('"') {
+        if let Some(close_idx) = after_open.find('"') {
+            let quoted_exe = &after_open[..close_idx];
+            let rest = &after_open[close_idx + 1..];
+            let lower_exe = quoted_exe.to_ascii_lowercase();
+            let is_exe_path = !quoted_exe.contains('$')
+                && !quoted_exe.contains('\n')
+                && !quoted_exe.contains('\r')
+                && (lower_exe.ends_with(".exe")
+                    || lower_exe.ends_with(".bat")
+                    || lower_exe.ends_with(".cmd")
+                    || lower_exe.ends_with(".com"));
+            let has_args_on_line = rest.starts_with([' ', '\t']) && {
+                let r = rest.trim_start_matches([' ', '\t']);
+                !r.is_empty() && !r.starts_with(['\r', '\n', '|', ';', '#'])
+            };
+            if is_exe_path && has_args_on_line {
+                return format!("& {trimmed_start}");
+            }
+        }
+    }
+    script.to_string()
+}
+
 fn resolve_spawn(
     command: Option<&str>,
     program: Option<&str>,
@@ -849,11 +1043,30 @@ fn resolve_spawn(
             return Ok(direct);
         }
     }
-    let effective_shell = if requested_shell == "auto" && looks_like_cmd_batch_invocation(script) {
+    let mut effective_shell = if requested_shell == "auto" && looks_like_cmd_batch_invocation(script) {
         "cmd"
     } else {
         requested_shell.as_str()
     };
+    if cfg!(windows)
+        && effective_shell == "cmd"
+        && (script.contains('\n') || script.contains('\r'))
+        && has_newline_inside_double_quotes(script)
+    {
+        if let Some((executable, args)) = try_parse_direct_multiline_argv(script) {
+            return Ok(ResolvedSpawn {
+                executable,
+                args,
+                raw_windows_arg: None,
+                stdin_payload: None,
+                safety_text: script.to_string(),
+                auto_direct_fallback: false,
+            });
+        }
+        if !contains_cmd_percent_expansion(script) {
+            effective_shell = "powershell";
+        }
+    }
 
     match effective_shell {
         "cmd" => {
@@ -934,7 +1147,7 @@ fn resolve_spawn(
                     bootstrap.to_string(),
                 ],
                 raw_windows_arg: None,
-                stdin_payload: Some(format!("{script}\n")),
+                stdin_payload: Some(format!("{}\n", normalize_powershell_leading_quoted_exe(script))),
                 safety_text: script.to_string(),
                 auto_direct_fallback: false,
             })
@@ -3207,8 +3420,19 @@ struct ManagedSession {
     notify: Notify,
 }
 
+const MAX_COMPLETED_SESSION_RECORDS: usize = 64;
+
+#[derive(Clone)]
+struct CompletedSessionRecord {
+    workspace_id: String,
+    exit_code: Option<i32>,
+    wall_time_ms: u64,
+    interactive_desktop: Option<String>,
+}
+
 pub struct ProcessSessionManager {
     sessions: Mutex<HashMap<u32, Arc<ManagedSession>>>,
+    completed_sessions: Mutex<std::collections::VecDeque<(u32, CompletedSessionRecord)>>,
     next_id: Mutex<u32>,
 }
 
@@ -3231,8 +3455,23 @@ impl ProcessSessionManager {
         let seed = (rand::random::<u16>() as u32 % 8000) + 1000;
         Self {
             sessions: Mutex::new(HashMap::new()),
+            completed_sessions: Mutex::new(std::collections::VecDeque::with_capacity(
+                MAX_COMPLETED_SESSION_RECORDS,
+            )),
             next_id: Mutex::new(seed),
         }
+    }
+
+    fn record_completed_session(&self, session_id: u32, rec: CompletedSessionRecord) {
+        let mut guard = self.completed_sessions.lock();
+        if let Some(existing) = guard.iter_mut().find(|(id, _)| *id == session_id) {
+            existing.1 = rec;
+            return;
+        }
+        if guard.len() >= MAX_COMPLETED_SESSION_RECORDS {
+            guard.pop_front();
+        }
+        guard.push_back((session_id, rec));
     }
 
     pub fn running_count(&self) -> usize {
@@ -3245,23 +3484,46 @@ impl ProcessSessionManager {
 
     /// Reap exited sessions whose unread buffer was never polled within `FINISHED_SESSION_TTL`.
     pub fn reap_stale_sessions(&self) -> usize {
-        let mut map = self.sessions.lock();
-        let before = map.len();
-        map.retain(|_, s| {
-            let g = s.inner.lock();
-            if g.running {
-                true
-            } else {
-                g.finished_at
-                    .map(|t| t.elapsed() < FINISHED_SESSION_TTL)
-                    .unwrap_or(true)
-            }
-        });
-        before - map.len()
+        let mut stale = Vec::new();
+        let removed = {
+            let mut map = self.sessions.lock();
+            let before = map.len();
+            map.retain(|&sid, s| {
+                let g = s.inner.lock();
+                if g.running {
+                    true
+                } else {
+                    let keep = g
+                        .finished_at
+                        .map(|t| t.elapsed() < FINISHED_SESSION_TTL)
+                        .unwrap_or(true);
+                    if !keep {
+                        stale.push((
+                            sid,
+                            CompletedSessionRecord {
+                                workspace_id: g.workspace_id.clone(),
+                                exit_code: g.exit_code,
+                                wall_time_ms: g.started_at.elapsed().as_millis() as u64,
+                                interactive_desktop: g.interactive_desktop.clone(),
+                            },
+                        ));
+                    }
+                    keep
+                }
+            });
+            before - map.len()
+        };
+        for (sid, rec) in stale {
+            self.record_completed_session(sid, rec);
+        }
+        removed
     }
 
     /// Terminate and remove all sessions owned by a given `workspace_id` / MCP session key.
     pub fn terminate_owner(&self, owner_id: &str) -> usize {
+        self.completed_sessions
+            .lock()
+            .retain(|(_, rec)| rec.workspace_id != owner_id);
         let to_kill: Vec<Arc<ManagedSession>> = {
             let mut map = self.sessions.lock();
             let ids: Vec<u32> = map
@@ -3433,6 +3695,8 @@ impl ProcessSessionManager {
                 g.running = false;
                 g.finished_at = Some(Instant::now());
                 g.exit_code = code;
+                g.job.take();
+                g.pid = None;
                 drop(g);
                 s_wait.notify.notify_waiters();
             });
@@ -3528,6 +3792,8 @@ impl ProcessSessionManager {
             g.running = false;
             g.finished_at = Some(Instant::now());
             g.exit_code = code;
+            g.job.take();
+            g.pid = None;
             drop(g);
             s_wait.notify.notify_waiters();
         });
@@ -3550,12 +3816,36 @@ impl ProcessSessionManager {
         max_output_chars: usize,
     ) -> Result<ProcessSessionSnapshot> {
         self.reap_stale_sessions();
-        let session = self
-            .sessions
-            .lock()
-            .get(&session_id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Unknown or expired process sessionId {session_id}"))?;
+        let Some(session) = self.sessions.lock().get(&session_id).cloned() else {
+            let completed = self
+                .completed_sessions
+                .lock()
+                .iter()
+                .find(|(id, _)| *id == session_id)
+                .map(|(_, rec)| rec.clone());
+            if let Some(rec) = completed {
+                if rec.workspace_id != workspace_id {
+                    bail!("sessionId {session_id} belongs to another workspace");
+                }
+                if let Some(input_chars) = chars.filter(|s| !s.is_empty()) {
+                    if input_chars != "\u{0003}" {
+                        bail!(
+                            "Managed destructive-guard permits empty output polls and Ctrl-C (`\\u0003`) only on `write_stdin`."
+                        );
+                    }
+                }
+                return Ok(ProcessSessionSnapshot {
+                    session_id,
+                    output: String::new(),
+                    output_truncated: false,
+                    running: false,
+                    exit_code: rec.exit_code,
+                    wall_time_ms: rec.wall_time_ms,
+                    interactive_desktop: rec.interactive_desktop,
+                });
+            }
+            bail!("Unknown or expired process sessionId {session_id}");
+        };
 
         {
             let g = session.inner.lock();
@@ -3617,7 +3907,15 @@ impl ProcessSessionManager {
             }
         }
 
-        let (raw_output, byte_capture_omitted, running, exit_code, wall_time_ms, interactive_desktop) = {
+        let (
+            raw_output,
+            byte_capture_omitted,
+            running,
+            exit_code,
+            wall_time_ms,
+            interactive_desktop,
+            ws_id,
+        ) = {
             let mut g = session.inner.lock();
             let running = g.running;
             let (decoded, omitted) = g.unread_capture.drain_for_session(running);
@@ -3628,11 +3926,21 @@ impl ProcessSessionManager {
                 g.exit_code,
                 g.started_at.elapsed().as_millis() as u64,
                 g.interactive_desktop.clone(),
+                g.workspace_id.clone(),
             )
         };
 
         if !running {
             self.sessions.lock().remove(&session_id);
+            self.record_completed_session(
+                session_id,
+                CompletedSessionRecord {
+                    workspace_id: ws_id,
+                    exit_code,
+                    wall_time_ms,
+                    interactive_desktop: interactive_desktop.clone(),
+                },
+            );
         }
 
         let failed = !running && exit_code.unwrap_or(1) != 0;
@@ -4105,5 +4413,86 @@ mod tests {
             combined_out.len()
         );
         assert!(any_truncated, "expected output_truncated=true on >650 KiB session");
+    }
+
+    #[test]
+    fn multiline_quoted_cmd_parses_to_direct_argv_without_touching_normal_cmd() {
+        assert!(!has_newline_inside_double_quotes(
+            "call \"C:\\Program Files\\vcvars64.bat\"\ncl.exe /O2 main.cpp"
+        ));
+        assert!(has_newline_inside_double_quotes(
+            "\"C:\\Python\\python.exe\" -c \"import sys\nvals = [1, 2, 3]\nprint(sum(vals))\""
+        ));
+
+        let (exe, args) = try_parse_direct_multiline_argv(
+            "\"C:\\Python\\python.exe\" -c \"import sys\nvals = [1, 2, 3]\nprint('OK=' + str(sum(vals)))\"",
+        )
+        .unwrap();
+        assert_eq!(exe, "C:\\Python\\python.exe");
+        assert_eq!(
+            args,
+            vec![
+                "-c".to_string(),
+                "import sys\nvals = [1, 2, 3]\nprint('OK=' + str(sum(vals)))".to_string()
+            ]
+        );
+
+        assert_eq!(
+            normalize_powershell_leading_quoted_exe("\"C:\\Python\\python.exe\" -c \"print(1)\""),
+            "& \"C:\\Python\\python.exe\" -c \"print(1)\""
+        );
+        assert_eq!(
+            normalize_powershell_leading_quoted_exe("$x = \"hello.exe\""),
+            "$x = \"hello.exe\""
+        );
+    }
+
+    #[tokio::test]
+    async fn write_stdin_post_exit_repoll_is_idempotent_and_workspace_isolated() {
+        let dir = tempdir().unwrap();
+        let mgr = ProcessSessionManager::new();
+        let (cmd, sh) = if cfg!(windows) {
+            ("cmd /C echo idempotent_done", "cmd")
+        } else {
+            ("echo idempotent_done", "sh")
+        };
+        let snap1 = mgr
+            .start_command(
+                "ws_alpha",
+                dir.path(),
+                dir.path(),
+                cmd,
+                Some(sh),
+                2_000,
+                8_000,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!snap1.running);
+        assert_eq!(snap1.exit_code, Some(0));
+        assert!(snap1.output.contains("idempotent_done"));
+
+        // Follow-up poll after completion must succeed idempotently instead of throwing TOOL_ERROR
+        let snap2 = mgr
+            .poll_or_control("ws_alpha", snap1.session_id, None, 500, 8_000)
+            .await
+            .unwrap();
+        assert!(!snap2.running);
+        assert_eq!(snap2.exit_code, Some(0));
+        assert!(snap2.output.is_empty());
+
+        // Cross-workspace guard must still reject foreign workspaceId
+        assert!(
+            mgr.poll_or_control("ws_other", snap1.session_id, None, 500, 8_000)
+                .await
+                .is_err()
+        );
+        // Truly unknown sessionId must still error
+        assert!(
+            mgr.poll_or_control("ws_alpha", 999_999, None, 500, 8_000)
+                .await
+                .is_err()
+        );
     }
 }

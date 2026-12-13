@@ -1,6 +1,6 @@
 use crate::cache::WorkspaceCache;
 use crate::fs_tools::{
-    GREP_CHAR_BUDGET, GrepPrepared, ReadMode, ReadTarget, compute_weighted_waterfill_caps,
+    GrepPrepared, ReadMode, ReadTarget, compute_weighted_waterfill_caps,
     execute_glob, execute_grep_prepared_with_case, execute_ls, execute_read, execute_symbols,
     truncate_lines_clean,
 };
@@ -490,7 +490,7 @@ pub async fn execute_batch(
                 } => {
                     let cap = max_chars
                         .map(|c| c.clamp(256, total_budget))
-                        .unwrap_or_else(|| GREP_CHAR_BUDGET.min(soft_op_ceiling));
+                        .unwrap_or(soft_op_ceiling);
                     tokio::task::spawn_blocking(move || {
                         let prepared = execute_grep_prepared_with_case(
                             &cache,
@@ -503,10 +503,11 @@ pub async fn execute_batch(
                             ignore_case,
                         )?;
                         if files_only {
-                            let text = prepared.render_files_summary(cap, max_matches);
+                            let (text, pre_truncated) =
+                                prepared.render_files_summary_with_flag(cap, max_matches);
                             return Ok(StepPayload::Text {
                                 text,
-                                pre_truncated: false,
+                                pre_truncated,
                             });
                         }
                         let (rendered, capped) = prepared.render_with_flag(cap, max_matches);
@@ -623,6 +624,7 @@ pub async fn execute_batch(
                         },
                         None => ws_root.clone(),
                     };
+                    let ws_root_after = ws_root.clone();
                     let cmd_res = run_short_command(ShortCommandInput {
                         command,
                         program,
@@ -637,6 +639,7 @@ pub async fn execute_batch(
                     })
                     .await;
                     cache.bump_external_gen();
+                    cache.invalidate_tree_for(&ws_root_after);
                     cmd_res.map(|r| StepPayload::Cmd {
                         failed: r.timed_out || r.exit_code.unwrap_or(1) != 0,
                         pre_truncated: r.output_truncated,
@@ -1118,5 +1121,61 @@ mod tests {
         .await
         .unwrap();
         assert!(out3.contains("module_3.cpp"));
+    }
+
+    #[tokio::test]
+    async fn batch_grep_expands_into_available_budget_above_14k_without_truncation() {
+        let dir = tempdir().unwrap();
+        let clean_root = crate::access::canonicalize_clean(dir.path()).unwrap();
+        let cfg = clean_root.join("config.toml");
+        crate::access::save_directory_access_toml(
+            &cfg,
+            crate::access::AccessMode::Selected,
+            &[clean_root.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let access = DirectoryAccessPolicy::new(cfg, clean_root.clone());
+        let cache = Arc::new(WorkspaceCache::new());
+
+        let mut src = String::new();
+        for i in 1..=240 {
+            src.push_str(&format!(
+                "pub fn batch_budget_expand_probe_fn_{i:03}(alpha: u32, beta: u32) -> u32 {{ alpha + beta + {i} }}\n"
+            ));
+        }
+        crate::fs_tools::execute_write(&cache, &access, &clean_root, "src/lib.rs", &src).unwrap();
+
+        let (out, steps) = execute_batch(
+            cache,
+            access,
+            clean_root,
+            vec![
+                BatchOperation::Grep {
+                    pattern: "pub fn batch_budget_expand_probe_fn_".to_string(),
+                    path: None,
+                    include: None,
+                    context: None,
+                    ignore_case: false,
+                    files_only: false,
+                    max_matches: None,
+                    max_chars: None,
+                },
+                BatchOperation::Ls {
+                    path: Some("src".to_string()),
+                    max_chars: None,
+                },
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(steps.len(), 2);
+        assert!(
+            !steps[0].truncated,
+            "2-op batch must not prematurely truncate ~24k grep at 14k! out len={}",
+            out.len()
+        );
+        assert!(out.contains("batch_budget_expand_probe_fn_240"));
     }
 }

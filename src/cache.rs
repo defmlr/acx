@@ -94,6 +94,12 @@ impl CachedTextFile {
 }
 
 pub fn is_cacheable_source_file(path: &Path) -> bool {
+    if matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("CMakeLists.txt" | "Makefile" | "Dockerfile" | "Justfile" | ".gitignore" | "LICENSE")
+    ) {
+        return true;
+    }
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         return matches!(
             ext.to_ascii_lowercase().as_str(),
@@ -139,8 +145,20 @@ pub fn is_cacheable_source_file(path: &Path) -> bool {
                 | "kt"
                 | "cs"
                 | "swift"
+                | "dart"
                 | "gd"
                 | "lua"
+                | "luau"
+                | "zig"
+                | "odin"
+                | "rb"
+                | "php"
+                | "ex"
+                | "exs"
+                | "scala"
+                | "hs"
+                | "ml"
+                | "mli"
                 | "cmake"
                 | "tf"
                 | "hcl"
@@ -159,21 +177,15 @@ pub fn is_cacheable_source_file(path: &Path) -> bool {
                 | "scss"
                 | "sql"
                 | "proto"
-                | "json"
-                | "jsonc"
                 | "csproj"
                 | "sln"
                 | "props"
                 | "targets"
-                | "xml"
                 | "ini"
                 | "cfg"
         );
     }
-    matches!(
-        path.file_name().and_then(|n| n.to_str()),
-        Some("CMakeLists.txt" | "Makefile" | "Dockerfile" | "Justfile" | ".gitignore" | "LICENSE")
-    )
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +194,7 @@ pub struct IndexedWorkspaceFile {
     pub rel_slash: String,
     pub file_name: String,
     pub norm_key: String,
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -194,19 +207,24 @@ struct CachedFileIndex {
 struct CacheState {
     entries: HashMap<String, CachedTextFile>,
     total_bytes: usize,
+    max_bytes: usize,
     file_indexes: HashMap<String, CachedFileIndex>,
 }
 
 impl CacheState {
     fn insert_bounded(&mut self, key: String, entry: CachedTextFile) {
+        let max_bytes = self.max_bytes;
         let entry_bytes = entry.content.len();
-        if entry_bytes > MAX_CACHE_BYTES {
+        if entry_bytes > max_bytes {
             return;
         }
-        if self.total_bytes + entry_bytes > MAX_CACHE_BYTES {
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.content.len());
+        }
+        if self.total_bytes + entry_bytes > max_bytes {
             // LRU-approximate partial eviction: shed ~30% of least-recently-used bytes
             // so hot files currently being edited stay resident in RAM!
-            let target_bytes = (MAX_CACHE_BYTES * 7) / 10;
+            let target_bytes = (max_bytes * 7) / 10;
             let mut ranked: Vec<(u64, String)> = self
                 .entries
                 .iter()
@@ -221,14 +239,12 @@ impl CacheState {
                     break;
                 }
             }
-            if self.total_bytes + entry_bytes > MAX_CACHE_BYTES {
+            if self.total_bytes + entry_bytes > max_bytes {
                 self.entries.clear();
                 self.total_bytes = 0;
             }
         }
-        if let Some(prev) = self.entries.insert(key, entry) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.content.len());
-        }
+        self.entries.insert(key, entry);
         self.total_bytes += entry_bytes;
     }
 }
@@ -254,10 +270,20 @@ impl Default for WorkspaceCache {
 
 impl WorkspaceCache {
     pub fn new() -> Self {
+        let default_max = std::env::var("ACX_MAX_CACHE_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|mb| mb.clamp(16, 2048) * 1024 * 1024)
+            .unwrap_or(MAX_CACHE_BYTES);
+        Self::with_max_bytes(default_max)
+    }
+
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
             inner: Arc::new(RwLock::new(CacheState {
                 entries: HashMap::new(),
                 total_bytes: 0,
+                max_bytes: max_bytes.max(16 * 1024 * 1024),
                 file_indexes: HashMap::new(),
             })),
             watchers: Mutex::new(HashMap::new()),
@@ -267,6 +293,10 @@ impl WorkspaceCache {
             access_clock: AtomicU64::new(1),
             external_gen: AtomicU64::new(1),
         }
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.inner.read().max_bytes
     }
 
     /// Bumps the external-mutation generation counter (called after `exec` / `verify` commands)
@@ -405,6 +435,45 @@ impl WorkspaceCache {
         out
     }
 
+    /// Batch single-lock RAM lookup for `&[&IndexedWorkspaceFile]` slices (used by multi-threaded `symbols`).
+    pub fn peek_cached_refs_batch(
+        &self,
+        files: &[&IndexedWorkspaceFile],
+    ) -> Vec<Option<CachedTextFile>> {
+        let raw: Vec<Option<CachedTextFile>> = {
+            let guard = self.inner.read();
+            let tick = self.next_access_tick();
+            files
+                .iter()
+                .map(|f| {
+                    let v = guard.entries.get(&f.norm_key).cloned();
+                    if let Some(ref e) = v {
+                        e.last_access.store(tick, Ordering::Relaxed);
+                    }
+                    v
+                })
+                .collect()
+        };
+        let mut hits = 0u64;
+        let out: Vec<Option<CachedTextFile>> = files
+            .iter()
+            .zip(raw)
+            .map(|(f, opt)| {
+                let hit = opt?;
+                if self.validate_cached_hit(&f.abs_path, &f.norm_key, &hit) {
+                    hits += 1;
+                    Some(hit)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if hits > 0 {
+            self.hit_count.fetch_add(hits, Ordering::Relaxed);
+        }
+        out
+    }
+
     /// Returns a live-cached text file if already loaded in RAM without statting disk
     /// (kept coherent with external IDE/compiler edits via `RecommendedWatcher`!).
     pub fn peek_cached_text(&self, path: &Path) -> Option<Arc<String>> {
@@ -504,12 +573,31 @@ impl WorkspaceCache {
     ) -> Option<CachedTextFile> {
         let over_limit = bytes.len() > MAX_OPPORTUNISTIC_SOURCE_BYTES;
         let text = String::from_utf8(bytes).ok()?;
+        Some(self.cache_opportunistic_str_with_meta(path, text, over_limit, pre_meta))
+    }
+
+    pub fn cache_opportunistic_slice_with_meta(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        pre_meta: Option<&fs::Metadata>,
+    ) -> Option<CachedTextFile> {
+        let over_limit = bytes.len() > MAX_OPPORTUNISTIC_SOURCE_BYTES;
+        let s = std::str::from_utf8(bytes).ok()?;
+        Some(self.cache_opportunistic_str_with_meta(path, s.to_string(), over_limit, pre_meta))
+    }
+
+    fn cache_opportunistic_str_with_meta(
+        &self,
+        path: &Path,
+        text: String,
+        over_limit: bool,
+        pre_meta: Option<&fs::Metadata>,
+    ) -> CachedTextFile {
         let size_bytes = text.len() as u64;
         let arc_text = Arc::new(text);
-        let trigram_bloom = compute_trigram_bloom(arc_text.as_bytes());
         let line_starts = Arc::new(compute_line_starts(&arc_text));
         let line_count = line_starts.len();
-        let sha256 = sha256_hex(arc_text.as_bytes());
         let cur_gen = self.current_external_gen();
 
         if !over_limit && is_cacheable_source_file(path) {
@@ -530,6 +618,8 @@ impl WorkspaceCache {
                     None => None,
                 };
                 if modified.is_some() {
+                    let trigram_bloom = compute_trigram_bloom(arc_text.as_bytes());
+                    let sha256 = sha256_hex(arc_text.as_bytes());
                     let entry = CachedTextFile {
                         content: arc_text,
                         line_starts,
@@ -544,16 +634,16 @@ impl WorkspaceCache {
                         validated_gen: Arc::new(AtomicU64::new(cur_gen)),
                     };
                     self.inner.write().insert_bounded(key, entry.clone());
-                    return Some(entry);
+                    return entry;
                 }
             }
         }
 
-        Some(CachedTextFile {
+        CachedTextFile {
             content: arc_text,
             line_starts,
-            trigram_bloom,
-            sha256,
+            trigram_bloom: [u64::MAX, u64::MAX],
+            sha256: String::new(),
             size_bytes,
             line_count,
             modified: None,
@@ -561,7 +651,27 @@ impl WorkspaceCache {
             skeleton: None,
             last_access: Arc::new(AtomicU64::new(self.next_access_tick())),
             validated_gen: Arc::new(AtomicU64::new(cur_gen)),
-        })
+        }
+    }
+
+    fn build_lossy_uncached_entry(lossy: String) -> CachedTextFile {
+        let size_bytes = lossy.len() as u64;
+        let arc_text = Arc::new(lossy);
+        let line_starts = Arc::new(compute_line_starts(&arc_text));
+        let line_count = line_starts.len();
+        CachedTextFile {
+            content: arc_text,
+            line_starts,
+            trigram_bloom: [u64::MAX, u64::MAX],
+            sha256: String::new(),
+            size_bytes,
+            line_count,
+            modified: None,
+            outline: None,
+            skeleton: None,
+            last_access: Arc::new(AtomicU64::new(0)),
+            validated_gen: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// Like `cache_opportunistic_entry_with_meta`, except non-UTF-8 files (CP932/Shift-JIS/Latin-1)
@@ -572,30 +682,31 @@ impl WorkspaceCache {
         bytes: Vec<u8>,
         pre_meta: Option<&fs::Metadata>,
     ) -> CachedTextFile {
+        let over_limit = bytes.len() > MAX_OPPORTUNISTIC_SOURCE_BYTES;
         match String::from_utf8(bytes) {
-            Ok(utf8_str) => self
-                .cache_opportunistic_entry_with_meta(path, utf8_str.into_bytes(), pre_meta)
-                .expect("valid UTF-8 bytes must yield Some"),
-            Err(err) => {
-                let lossy = String::from_utf8_lossy(err.as_bytes()).into_owned();
-                let size_bytes = lossy.len() as u64;
-                let arc_text = Arc::new(lossy);
-                let line_starts = Arc::new(compute_line_starts(&arc_text));
-                let line_count = line_starts.len();
-                CachedTextFile {
-                    content: arc_text,
-                    line_starts,
-                    trigram_bloom: [u64::MAX, u64::MAX],
-                    sha256: String::new(),
-                    size_bytes,
-                    line_count,
-                    modified: None,
-                    outline: None,
-                    skeleton: None,
-                    last_access: Arc::new(AtomicU64::new(0)),
-                    validated_gen: Arc::new(AtomicU64::new(0)),
-                }
-            }
+            Ok(utf8_str) => self.cache_opportunistic_str_with_meta(path, utf8_str, over_limit, pre_meta),
+            Err(err) => Self::build_lossy_uncached_entry(
+                String::from_utf8_lossy(err.as_bytes()).into_owned(),
+            ),
+        }
+    }
+
+    /// Zero-Vec fast path for `< 8 KiB` stack-probed files, preserving non-UTF-8 lossy fallback.
+    pub fn cache_or_lossy_slice_with_meta(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        pre_meta: Option<&fs::Metadata>,
+    ) -> CachedTextFile {
+        let over_limit = bytes.len() > MAX_OPPORTUNISTIC_SOURCE_BYTES;
+        match std::str::from_utf8(bytes) {
+            Ok(utf8_str) => self.cache_opportunistic_str_with_meta(
+                path,
+                utf8_str.to_string(),
+                over_limit,
+                pre_meta,
+            ),
+            Err(_) => Self::build_lossy_uncached_entry(String::from_utf8_lossy(bytes).into_owned()),
         }
     }
 
@@ -692,7 +803,7 @@ impl WorkspaceCache {
                         }
                     });
                     g.total_bytes = g.total_bytes.saturating_sub(removed_bytes);
-                    g.file_indexes.clear();
+                    g.file_indexes.remove(&watched_root_key);
                 }
                 return;
             }
@@ -728,7 +839,7 @@ impl WorkspaceCache {
                 }
             }
             if is_create_or_remove || external_rename_or_new {
-                g.file_indexes.clear();
+                g.file_indexes.remove(&watched_root_key);
             }
         }) else {
             return;
@@ -807,6 +918,10 @@ impl WorkspaceCache {
                 if !dent.file_type().is_some_and(|ft| ft.is_file()) {
                     return WalkState::Continue;
                 };
+                #[cfg(windows)]
+                let size_bytes = dent.metadata().ok().map(|m| m.len());
+                #[cfg(not(windows))]
+                let size_bytes = None;
                 let p = dent.into_path();
                 let rel_slash = p
                     .strip_prefix(&root_ref)
@@ -824,6 +939,7 @@ impl WorkspaceCache {
                     rel_slash,
                     file_name,
                     norm_key,
+                    size_bytes,
                 });
 
                 if guard.buf.len() >= 64 {
@@ -938,9 +1054,36 @@ impl WorkspaceCache {
     }
 
     /// Invalidates cached directory trees when files are created, moved, or deleted,
-    /// while preserving all live-validated text/outline buffers in the 128 MiB RAM cache!
+    /// while preserving all live-validated text/outline buffers in the RAM cache!
     pub fn invalidate_tree(&self) {
         self.inner.write().file_indexes.clear();
+    }
+
+    /// Invalidates only the target workspace's cached directory tree index so commands
+    /// or file creations in one repository never force directory re-walks in sibling workspaces.
+    pub fn invalidate_tree_for(&self, workspace_root: &Path) {
+        let raw_key = normalize_path_key(workspace_root);
+        let canon_key = crate::access::canonicalize_clean(workspace_root)
+            .ok()
+            .map(|p| normalize_path_key(&p));
+        let mut guard = self.inner.write();
+        guard.file_indexes.remove(&raw_key);
+        if let Some(ck) = canon_key {
+            guard.file_indexes.remove(&ck);
+        }
+    }
+
+    pub fn has_fresh_file_index(&self, workspace_root: &Path) -> bool {
+        let canon = crate::access::canonicalize_clean(workspace_root)
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let root_key = normalize_path_key(&canon);
+        let raw_key = normalize_path_key(workspace_root);
+        let guard = self.inner.read();
+        guard
+            .file_indexes
+            .get(&root_key)
+            .or_else(|| guard.file_indexes.get(&raw_key))
+            .is_some_and(|idx| idx.built_at.elapsed() < FILE_INDEX_TTL)
     }
 
     pub fn clear(&self) {
